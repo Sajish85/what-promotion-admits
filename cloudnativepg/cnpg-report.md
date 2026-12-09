@@ -92,6 +92,30 @@ Gap verification: slow-cell ratios were 1.000 to 1.003 (B 10, B 100: 1.000 to 1.
 
 Which replica the operator promoted (B, Bb): the one with the smaller verified gap in 10/10 in each cell; the two replicas differed by 0.20 to 0.31 MiB (B 10), 1.75 to 3.25 MiB (B 100), 0.09 to 0.17 MiB (Bb 10).
 
+## Recheck under 1.31.0 RC1 (December 2026)
+
+The full study was re-run with the operator swapped from 1.30.2 to 1.31.0 RC1, harness and scenarios unchanged. The recheck forced two rig changes, labelled here: Kubernetes moved from 1.34.11 to 1.35.8 (RC1 supports 1.35 and above), and the runs were done on an Azure VM rather than the original host, so timings are rig-dependent and omitted from this section. PostgreSQL stayed on 17 (17.11 in these runs). 65 of the 70 planned runs are valid, 30 from session 1 and 35 from session 2, out of 78 attempts in total. Recomputing the loss figures from the stored acked and surviving lists with this study's analyze.py matches all 46 promoted valid runs (SHA-256 verified).
+
+| Cell | RC1 runs | Outcome under RC1 | Acked lost at promotion (min - med - max) | Against 1.30.2 |
+|---|---|---|---|---|
+| B 10 | 10/10 valid | promoted, silent | 1,172 - 1,180 - 1,180 | replicates (1,152 - 1,179 - 1,180) |
+| B 100 | 10/10 valid | promoted; 8 rows flagged "warned", a harness regex artefact, see below | 11,712 - 11,766 - 11,780 | replicates (11,763 - 11,769 - 11,778) |
+| Bb 10 | 10/10 valid | promoted, silent | 1,175 - 1,201 - 1,225 | replicates (1,181 - 1,200 - 1,236) |
+| C 10 | 10/10 valid | held back 9/10; 1 promoted | 1,164 (the single promoted run) | changed (promoted 10/10; 1,176 - 1,180 - 1,181) |
+| C 100 | 10/10 valid | held back 10/10; nothing promoted | none | changed (promoted 10/10; 11,759 - 11,766 - 11,776) |
+| D 10 | 5/10 valid, 18 attempts | promoted; promoted pod shut down afterwards 5/5 | 1,158 - 1,160 - 1,178 | replicates where measurable (1,152 - 1,154 - 1,178) |
+| D 100 | 10/10 valid | promoted; promoted pod shut down afterwards 10/10 | 11,647 - 11,654 - 11,775 | replicates (11,736 - 11,750 - 11,773) |
+
+B and Bb replicate. Automatic failover promoted the replica with the smaller verified gap in 30/30 runs and lost the whole gap at both sizes, with no refusal or lag text in command output or operator log. The 8 "warned" rows at B 100 are the baseline harness's log-flag regex matching the substring "lag" inside `--initdb-flags`, in a verbose pod-spec log line that RC1 added. Re-running the full regex over every affected operator log with that line excluded leaves zero matches, and the same artefact accounts for the "warned" flags on the promoted C and D rows. The results CSV keeps the flags exactly as the harness wrote them.
+
+C changed. With the primary pod already deleted, `kubectl cnpg promote` set targetPrimary and the Cluster entered "Switchover in progress", and the promotion then stayed where it was for the harness's full 180 s window in 19 of 20 runs, with the operator repeatedly emitting PromotionHeldBack ("This replica does not have all the data of the previous primary, which exists only there"). Nothing promoted in those runs, so nothing was lost. RC1's switchover position wait engaged on a promotion the plugin initiated after the primary was already gone: the promote takes the switchover path, and the wait cannot complete here, because the missing WAL exists only on the deleted primary and this deployment has no archive configured. The single exception, C-10MB-r09, promoted in 20.1 s and lost 1,164 acked transactions; its artefacts show no PromotionHeldBack event in its window and the Lease already re-issued to the promoted instance at promotion time, and the run began seconds after the previous run's recovery cycle had rebuilt the cluster. The artefacts do not establish the internal reason and none is claimed.
+
+D replicates where it could be measured. Where a D run completed, the candidate promoted through `pg_promote()`, lost the whole verified gap at both sizes, and the operator shut the promoted pod down afterwards, 15/15 valid runs, the same post-promotion response as the baseline. D at 10 MiB is the one cell that did not reach 10 valid runs: of 18 attempts (the protocol cap of need + 8, the same bound the baseline worked under), 13 were invalid, 12 with "pg_promote failed: server closed the connection unexpectedly (operator may have promoted first)" and 1 with survivors not read at promotion, the baseline's known D failure mode. The cell closed at 5 valid runs when the cap bound, and the invalid rows are preserved in the CSV with their reasons. At 100 MiB the bypass succeeded 10/10 on the first attempt each time.
+
+RC1 signals across all 70 runs: PromotionHeldBack appears only on the C path (present in 20/20 C runs' event captures, operative in 19). ReplicaDiverged and FailoverCancelled appear zero times, and status.divergedInstances was null in every watcher snapshot in both sessions. The Lease cnpg.io/position annotation tracked the current primary throughout. The machinery was live: it never gated an automatic failover, and it gated almost every plugin promotion.
+
+Limits of this recheck: the results are for 1.31.0 RC1, not 1.31 GA. The Kubernetes version bump is a covariate. D at 10 MiB rests on 5 valid runs rather than 10. Scenario C's hold was observed over a 180 s window; nothing in the runs shows whether it would clear over a longer period, and in this deployment the missing WAL has no source it could arrive from.
+
 ## What gates exist per path
 
 What the data shows, by path. "Observed" means a refusal or lag text did not appear in these runs; it does not prove no check exists in the code.
